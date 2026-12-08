@@ -1,0 +1,264 @@
+"""
+Retraction Highlighter
+======================
+Checks every DOI in a spreadsheet against the Retraction Watch database and
+marks the cell next to each DOI:
+
+    GREEN  "Not retracted"  - the DOI is not on the Retraction Watch list
+    RED    "RETRACTED ..."  - the DOI is on the list (with the type and date)
+
+How to use
+----------
+* Double-click this file (or run `python retraction_highlighter.py`) and pick
+  a spreadsheet in the window that opens, or
+* Drag a spreadsheet onto this file, or
+* Run `python retraction_highlighter.py "path\\to\\file.xlsx"`.
+
+The result is saved as a copy next to your file: <name>_checked.xlsx.
+Your original file is never changed.
+
+The Retraction Watch list is downloaded automatically (from Crossref) the
+first time and refreshed when it is more than 7 days old. It is saved as
+retraction_watch.csv in the same folder as this script.
+
+Needs: Python 3.8+ and openpyxl (pip install openpyxl).
+"""
+
+from __future__ import annotations
+
+import csv
+import re
+import sys
+import time
+import urllib.request
+from pathlib import Path
+
+try:
+    from openpyxl import Workbook, load_workbook
+    from openpyxl.styles import Font, PatternFill
+except ImportError:
+    print("This script needs openpyxl. Install it with:  pip install openpyxl")
+    input("Press Enter to close...")
+    sys.exit(1)
+
+RW_URL = "https://gitlab.com/crossref/retraction-watch-data/-/raw/main/retraction_watch.csv"
+RW_FILE = Path(__file__).resolve().parent / "retraction_watch.csv"
+MAX_AGE_DAYS = 7
+
+GREEN = PatternFill("solid", start_color="C6EFCE", end_color="C6EFCE")
+RED = PatternFill("solid", start_color="FFC7CE", end_color="FFC7CE")
+GREEN_FONT = Font(color="006100")
+RED_FONT = Font(color="9C0006", bold=True)
+
+DOI_RE = re.compile(r"10\.\d{4,9}/\S+", re.I)
+
+
+# --------------------------------------------------------------------------- DOIs
+def normalize_doi(value) -> str:
+    """Turn 'https://doi.org/10.1/ABC', 'doi:10.1/abc', ' 10.1/abc ' into '10.1/abc'."""
+    if value is None:
+        return ""
+    m = DOI_RE.search(str(value).strip())
+    if not m:
+        return ""
+    return m.group(0).lower().rstrip(".,;")
+
+
+# --------------------------------------------------------------------------- Retraction Watch
+def ensure_rw_list() -> None:
+    if RW_FILE.exists():
+        age_days = (time.time() - RW_FILE.stat().st_mtime) / 86400
+        if age_days <= MAX_AGE_DAYS:
+            print(f"Using Retraction Watch list from {RW_FILE.name} ({age_days:.1f} days old).")
+            return
+        print(f"Retraction Watch list is {age_days:.0f} days old - refreshing...")
+    else:
+        print("Retraction Watch list not found - downloading it (about 70 MB)...")
+
+    tmp = RW_FILE.with_suffix(".part")
+    try:
+        req = urllib.request.Request(RW_URL, headers={"User-Agent": "retraction-highlighter"})
+        with urllib.request.urlopen(req, timeout=60) as resp, open(tmp, "wb") as out:
+            total = 0
+            while chunk := resp.read(1 << 20):
+                out.write(chunk)
+                total += len(chunk)
+                print(f"\r  {total / 1e6:.0f} MB", end="", flush=True)
+        print()
+        tmp.replace(RW_FILE)
+    except Exception as exc:  # no internet etc. - fall back to an old copy if there is one
+        tmp.unlink(missing_ok=True)
+        if RW_FILE.exists():
+            print(f"\nCould not refresh the list ({exc}). Using the existing copy.")
+        else:
+            raise SystemExit(f"Could not download the Retraction Watch list: {exc}")
+
+
+def load_retracted_dois() -> dict[str, str]:
+    """Map normalized original-paper DOI -> short description, e.g. 'Retraction (2023-05-01)'."""
+    retracted: dict[str, str] = {}
+    with open(RW_FILE, encoding="utf-8", errors="replace", newline="") as f:
+        for row in csv.DictReader(f):
+            doi = normalize_doi(row.get("OriginalPaperDOI"))
+            if not doi:
+                continue
+            nature = (row.get("RetractionNature") or "Retraction").strip()
+            date = (row.get("RetractionDate") or "").split(" ")[0]
+            note = f"{nature} ({date})" if date else nature
+            # A paper can have several notices; keep a Retraction over a correction etc.
+            if doi not in retracted or nature.lower() == "retraction":
+                retracted[doi] = note
+    return retracted
+
+
+# --------------------------------------------------------------------------- spreadsheet
+def pick_file() -> Path | None:
+    try:
+        import tkinter as tk
+        from tkinter import filedialog
+    except ImportError:
+        return None
+    root = tk.Tk()
+    root.withdraw()
+    root.attributes("-topmost", True)
+    name = filedialog.askopenfilename(
+        title="Choose the spreadsheet with DOIs",
+        filetypes=[("Spreadsheets", "*.xlsx *.xlsm *.csv"), ("All files", "*.*")],
+    )
+    root.destroy()
+    return Path(name) if name else None
+
+
+def open_workbook(path: Path):
+    if path.suffix.lower() == ".csv":
+        wb = Workbook()
+        ws = wb.active
+        ws.title = path.stem[:31]
+        with open(path, encoding="utf-8-sig", errors="replace", newline="") as f:
+            for row in csv.reader(f):
+                ws.append(row)
+        return wb
+    if path.suffix.lower() == ".xls":
+        raise SystemExit("Old .xls files aren't supported. Open it in Excel and 'Save As' .xlsx first.")
+    return load_workbook(path, keep_vba=path.suffix.lower() == ".xlsm")
+
+
+def find_doi_column(ws) -> tuple[int, int] | None:
+    """Return (column index, header row) of the DOI column, or None.
+
+    Prefers a header called DOI / DI (Web of Science); otherwise picks the
+    column where most cells look like DOIs.
+    """
+    max_row = min(ws.max_row, 2000)
+    # 1) header in one of the first 10 rows
+    for r in range(1, min(ws.max_row, 10) + 1):
+        for c in range(1, ws.max_column + 1):
+            v = ws.cell(r, c).value
+            if isinstance(v, str) and v.strip().lower() in ("doi", "di", "doi number", "doi link", "article doi"):
+                return c, r
+    # 2) column whose values look most like DOIs
+    best_col, best_hits = None, 0
+    for c in range(1, ws.max_column + 1):
+        hits = sum(1 for r in range(1, max_row + 1) if normalize_doi(ws.cell(r, c).value))
+        if hits > best_hits:
+            best_col, best_hits = c, hits
+    if best_col and best_hits >= 1:
+        first = next(r for r in range(1, max_row + 1) if normalize_doi(ws.cell(r, best_col).value))
+        return best_col, first - 1  # row before the first DOI is treated as the header (may be 0)
+    return None
+
+
+def process_sheet(ws, retracted: dict[str, str]) -> tuple[int, int, int] | None:
+    found = find_doi_column(ws)
+    if not found:
+        return None
+    doi_col, header_row = found
+    status_col = doi_col + 1
+
+    # Make room: insert a new column right after the DOI column so nothing is overwritten.
+    ws.insert_cols(status_col)
+    ws.column_dimensions[ws.cell(1, status_col).column_letter].width = 32
+    if header_row >= 1:
+        h = ws.cell(header_row, status_col, "Retraction check")
+        h.font = Font(bold=True)
+
+    ok = bad = blank = 0
+    for r in range(header_row + 1, ws.max_row + 1):
+        raw = ws.cell(r, doi_col).value
+        doi = normalize_doi(raw)
+        if not doi:
+            if raw not in (None, ""):
+                ws.cell(r, status_col, "Not a valid DOI")
+            blank += 1
+            continue
+        cell = ws.cell(r, status_col)
+        if doi in retracted:
+            cell.value = f"RETRACTED - {retracted[doi]}"
+            cell.fill, cell.font = RED, RED_FONT
+            bad += 1
+        else:
+            cell.value = "Not retracted"
+            cell.fill, cell.font = GREEN, GREEN_FONT
+            ok += 1
+    return ok, bad, blank
+
+
+# --------------------------------------------------------------------------- main
+def main() -> None:
+    print("=== Retraction Highlighter ===\n")
+    if len(sys.argv) > 1:
+        path = Path(sys.argv[1].strip('"'))
+    else:
+        path = pick_file()
+        if path is None:
+            entered = input("Path to the spreadsheet: ").strip().strip('"')
+            path = Path(entered) if entered else None
+    if not path or not path.exists():
+        raise SystemExit("No spreadsheet chosen - nothing to do.")
+
+    ensure_rw_list()
+    print("Loading Retraction Watch list...")
+    retracted = load_retracted_dois()
+    print(f"  {len(retracted):,} retracted/flagged DOIs loaded.\n")
+
+    print(f"Checking {path.name} ...")
+    wb = open_workbook(path)
+    any_sheet = False
+    total_bad = 0
+    for ws in wb.worksheets:
+        res = process_sheet(ws, retracted)
+        if res is None:
+            continue
+        any_sheet = True
+        ok, bad, blank = res
+        total_bad += bad
+        print(f"  Sheet '{ws.title}': {ok} not retracted (green), {bad} RETRACTED (red), "
+              f"{blank} empty/invalid")
+    if not any_sheet:
+        raise SystemExit("No DOIs found in this spreadsheet.")
+
+    suffix = ".xlsm" if path.suffix.lower() == ".xlsm" else ".xlsx"
+    out = path.with_name(f"{path.stem}_checked{suffix}")
+    try:
+        wb.save(out)
+    except PermissionError:
+        raise SystemExit(f"Could not save {out.name} - close it in Excel and run again.")
+    print(f"\nSaved: {out}")
+    if total_bad:
+        print(f"WARNING: {total_bad} retracted article(s) found - see the red cells.")
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except SystemExit as e:
+        if e.code not in (None, 0):
+            print(e.code if isinstance(e.code, str) else f"Exited with code {e.code}")
+    except Exception as e:
+        print(f"Error: {e}")
+    # Keep the window open when the script is double-clicked
+    if sys.stdin and sys.stdin.isatty():
+        try:
+            input("\nPress Enter to close...")
+        except (EOFError, KeyboardInterrupt):
+            pass
